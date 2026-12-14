@@ -265,6 +265,46 @@ def do_checkin(cookie: str, token: str) -> Result:
     return Result("UNKNOWN", f"[{code}] {msg or '未知错误'}", payload)
 
 
+def feishu_notify(webhook_key: str, title: str, content: str) -> bool:
+    """飞书自定义机器人推送（text 消息）。webhook_key 为 hook/ 后那串 key。"""
+    key = (webhook_key or "").strip()
+    if not key:
+        return False
+    if key.startswith("http"):
+        url = key
+    else:
+        url = "https://open.feishu.cn/open-apis/bot/v2/hook/" + key
+    # content 可能是 HTML（PushPlus 用），这里做简单剥离，转纯文本
+    import re as _re
+    plain = _re.sub(r"<[^>]+>", "", content).replace("&nbsp;", " ").strip()
+    text = f"{title}\n{plain}"
+    try:
+        resp = requests.post(
+            url,
+            json={"msg_type": "text", "content": {"text": text}},
+            timeout=20,
+        )
+        payload = resp.json()
+        ok = str(payload.get("code", payload.get("StatusCode", -1))) in ("0", "200")
+        log(f"飞书推送{'成功' if ok else '失败'}：{payload.get('msg', payload.get('StatusMessage', ''))}")
+        return ok
+    except Exception as exc:
+        log(f"飞书推送异常：{type(exc).__name__}: {exc}")
+        return False
+
+
+def in_signin_window() -> bool:
+    """时间窗守卫：只在北京 08:30~23:30 执行，窗口外跳过（对抗 GitHub cron 随机漂移）。"""
+    if (os.getenv("SMZDM_TIME_WINDOW", "1").strip() == "0"):
+        return True
+    now = datetime.now(timezone(timedelta(hours=8)))
+    minutes = now.hour * 60 + now.minute
+    ok = 8 * 60 + 30 <= minutes <= 23 * 60 + 30
+    if not ok:
+        log(f"时间窗守卫：当前北京 {now.strftime('%Y-%m-%d %H:%M:%S')} 不在 08:30~23:30，跳过本次执行")
+    return ok
+
+
 def pushplus_notify(token: str, title: str, content: str) -> bool:
     url = "https://www.pushplus.plus/send"
     body = {
@@ -284,8 +324,21 @@ def pushplus_notify(token: str, title: str, content: str) -> bool:
         return False
 
 
+def notify_all(feishu_key: str, pushplus_token: str, title: str, body: str) -> None:
+    """同时推送到飞书（主）与 PushPlus（选填）。"""
+    if feishu_key:
+        feishu_notify(feishu_key, title, body)
+    if pushplus_token:
+        pushplus_notify(pushplus_token, title, body)
+
+
 def main() -> int:
     log("==== 什么值得买每日签到 开始 ====")
+
+    # 时间窗守卫：GitHub cron 会把计划点随机漂移 1~6 小时，窗口外的运行直接跳过，
+    # 避免半夜执行/推送。手动触发（SMZDM_SLOT 为空）也遵守守卫，可设 SMZDM_TIME_WINDOW=0 临时关闭。
+    if not in_signin_window():
+        return EXIT_OK
 
     cookie = (os.getenv("SMZDM_COOKIE") or "").strip()
     if not cookie:
@@ -297,6 +350,7 @@ def main() -> int:
     log(f"Cookie 长度 {len(cookie)} 字符")
 
     pushplus_token = (os.getenv("PUSHPLUS_TOKEN") or "").strip()
+    feishu_key = (os.getenv("FEISHU_BOT_KEY") or "").strip()
 
     # 步骤 1：校验登录态
     log("步骤 1/3：校验登录态 ...")
@@ -304,15 +358,12 @@ def main() -> int:
     if info.get("valid") is False:
         msg = info.get("error", "Cookie 已失效")
         log(f"  ✗ {msg}")
-        if pushplus_token:
-            pushplus_notify(
-                pushplus_token,
-                "【什么值得买】签到失败：Cookie 已失效",
-                f"<p>签到未能执行。</p><p>原因：{msg}</p>"
-                f"<p>请重新登录 smzdm.com 获取 Cookie，并在 GitHub 仓库 Secrets 中更新 "
-                f"<code>SMZDM_COOKIE</code>。</p>"
-                f"<p>时间：{now_cst()}</p>",
-            )
+        notify_all(
+            feishu_key, pushplus_token,
+            "❌ 签到失败 - Cookie 已失效",
+            f"什么值得买｜签到未能执行。原因：{msg}\n"
+            f"请重新登录 smzdm.com 获取 Cookie，更新 Secret SMZDM_COOKIE。\n时间：{now_cst()}",
+        )
         return EXIT_COOKIE_INVALID
 
     nickname = nickname_from_cookie(cookie) or info.get("nickname", "")
@@ -326,12 +377,12 @@ def main() -> int:
     if not token:
         err = token_payload.get("error_msg") or token_payload.get("error") or token_payload
         log(f"  ✗ 获取 token 失败：{err}")
-        if str(token_payload.get("error_code")) == "11111" and pushplus_token:
-            pushplus_notify(
-                pushplus_token,
-                "【什么值得买】签到失败：Cookie 已失效",
-                f"<p>获取 token 返回未登录，Cookie 已失效。</p>"
-                f"<p>请更新 <code>SMZDM_COOKIE</code>。</p><p>时间：{now_cst()}</p>",
+        if str(token_payload.get("error_code")) == "11111":
+            notify_all(
+                feishu_key, pushplus_token,
+                "❌ 签到失败 - Cookie 已失效",
+                f"什么值得买｜获取 token 返回未登录，Cookie 已失效。\n"
+                f"请更新 Secret SMZDM_COOKIE。\n时间：{now_cst()}",
             )
         return EXIT_COOKIE_INVALID if str(
             token_payload.get("error_code")
@@ -345,25 +396,27 @@ def main() -> int:
     result = do_checkin(cookie, token)
     log(f"  结果：{result.status} — {result.message}")
 
-    # 通知策略：SMZDM_SLOT 为工作流传入的触发 cron 原文。
-    # 主槽（凌晨 00:30，cron "30 16 * * *"）静默——成功/已签不推送，异常仍推送；
-    # 备用槽（07:10）与手动触发照常推送，作为当日签到成功的确认。
-    quiet_slot = (os.getenv("SMZDM_SLOT") or "").strip() == "30 16 * * *"
-    normal = result.status in ("SUCCESS", "ALREADY")
-    if pushplus_token and not (quiet_slot and normal):
-        emoji = {"SUCCESS": "✅", "ALREADY": "✅", "COOKIE_INVALID": "⚠️"}.get(
-            result.status, "❌"
-        )
-        title = f"【什么值得买】{emoji} {result.status}"
-        body = (
-            f"<p><b>账号：</b>{nickname}</p>"
-            f"<p><b>结果：</b>{result.message}</p>"
-            f"<p><b>状态码：</b>{result.status}</p>"
-            f"<p><b>时间：</b>{now_cst()}</p>"
-        )
+    # 推送策略（每天一条）：
+    #   SUCCESS（当天真正新签）→ 推「✅ 签到成功」，一天仅此一次；
+    #   ALREADY（后续重复命中）→ 静默，不刷屏；
+    #   任何失败 → 推「❌ 签到失败 + 原因」；
+    #   手动触发（SMZDM_SLOT 为空）→ 总是推一条，便于随时验证。
+    slot = (os.getenv("SMZDM_SLOT") or "").strip()
+    manual = not slot
+    should_push = (result.status == "SUCCESS" or
+                   result.status not in ("SUCCESS", "ALREADY") or manual)
+    if should_push and (feishu_key or pushplus_token):
+        if result.status == "SUCCESS":
+            title = "✅ 签到成功"
+        elif result.status == "ALREADY":
+            title = "✅ 签到成功"
+        else:
+            title = "❌ 签到失败"
+        detail = result.message
         if result.status == "COOKIE_INVALID":
-            body += "<p style='color:#c00'>请更新 GitHub Secrets 中的 SMZDM_COOKIE</p>"
-        pushplus_notify(pushplus_token, title, body)
+            detail += "（Cookie 已失效，请更新 Secret SMZDM_COOKIE）"
+        body = f"什么值得买 · {nickname}\n{detail}\n状态：{result.status}\n时间：{now_cst()}"
+        notify_all(feishu_key, pushplus_token, title, body)
 
     log("==== 结束 ====")
 
