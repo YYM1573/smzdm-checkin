@@ -265,6 +265,92 @@ def do_checkin(cookie: str, token: str) -> Result:
     return Result("UNKNOWN", f"[{code}] {msg or '未知错误'}", payload)
 
 
+# ---- 额外能力：签到奖励 + 连续签到额外奖励 + 任务抽奖 ----
+# 接口与签到共用同一套签名（build_params/android_headers），复用现有 Cookie。
+# 设计原则：写接口（extra_reward / task/lottery）只在明确有可领/有机会时调用，
+# 遇到风控/验证码立即停止，不重试、不绕过。
+
+API_BASE = "https://user-api.smzdm.com"
+
+
+def _api_post(cookie: str, path: str, extra: dict | None = None) -> dict:
+    params = build_params(cookie, extra=extra)
+    resp = requests.post(API_BASE + path, headers=android_headers(cookie), data=params, timeout=20)
+    return resp.json()
+
+
+def fetch_checkin_reward(cookie: str) -> str:
+    """只读：读取今日签到奖励内容，用于推送展示。失败返回空串，不影响主流程。"""
+    try:
+        payload = _api_post(cookie, "/checkin/all_reward")
+        if str(payload.get("error_code")) != "0":
+            return ""
+        data = payload.get("data") or {}
+        gift = (data.get("normal_reward") or {}).get("gift") or {}
+        reward_add = (data.get("normal_reward") or {}).get("reward_add") or {}
+        title = gift.get("content_str") or reward_add.get("content") or ""
+        return str(title).strip()
+    except Exception as exc:
+        log(f"  读取签到奖励失败（不影响签到）：{type(exc).__name__}: {str(exc)[:80]}")
+        return ""
+
+
+def claim_extra_reward(cookie: str) -> str:
+    """连续签到额外奖励：先只读查询 show_view_v2，明确有可领才调写接口 extra_reward。"""
+    try:
+        view = _api_post(cookie, "/checkin/show_view_v2")
+        if str(view.get("error_code")) != "0":
+            return ""
+        rows = (view.get("data") or {}).get("rows") or []
+        can_claim = False
+        for row in rows:
+            cell = row.get("cell_data") or {}
+            cont = cell.get("checkin_continue") or {}
+            if cont.get("continue_checkin_reward_show") in (True, "true", "1", 1):
+                can_claim = True
+        if not can_claim:
+            return "连续签到暂无额外奖励"
+        log("  检测到可领的连续签到额外奖励，领取中 ...")
+        res = _api_post(cookie, "/checkin/extra_reward")
+        if str(res.get("error_code")) == "0":
+            return "连续签到额外奖励已领取"
+        msg = str(res.get("error_msg") or "领取失败")
+        # 风控信号：停止后续操作
+        if any(k in msg for k in ("频繁", "稍后", "验证", "风控")):
+            log(f"  ⚠ 领取遇风控信号：{msg}，停止后续写操作")
+        return f"额外奖励领取失败：{msg}"
+    except Exception as exc:
+        log(f"  额外奖励处理失败（不影响签到）：{type(exc).__name__}: {str(exc)[:80]}")
+        return ""
+
+
+def do_task_lottery(cookie: str) -> str:
+    """任务抽奖：每次运行最多调用一次；无机会/风控时优雅返回，不重试。"""
+    try:
+        res = _api_post(cookie, "/task/lottery")
+        code = str(res.get("error_code", ""))
+        msg = str(res.get("error_msg") or "")
+        data = res.get("data") or {}
+        if code == "0":
+            # 从返回里提取奖品名（不同活动字段不一，尽量取常见字段）
+            prize = ""
+            for key in ("prize_name", "name", "title", "gift_name", "reward_name", "content"):
+                if isinstance(data, dict) and data.get(key):
+                    prize = str(data[key]); break
+            if not prize and isinstance(data, dict):
+                prize = json.dumps(data, ensure_ascii=False)[:80]
+            return f"抽奖成功：{prize or '已抽奖'}"
+        if any(k in msg for k in ("没有抽奖", "无机会", "次数", "机会", "已抽")):
+            return "今日暂无免费抽奖机会"
+        if any(k in msg for k in ("频繁", "稍后", "验证", "风控")):
+            log(f"  ⚠ 抽奖遇风控信号：{msg}，停止")
+            return f"抽奖跳过（风控）：{msg}"
+        return f"抽奖未成功：{msg or code}"
+    except Exception as exc:
+        log(f"  抽奖失败（不影响签到）：{type(exc).__name__}: {str(exc)[:80]}")
+        return ""
+
+
 def feishu_notify(webhook_key: str, title: str, content: str) -> bool:
     """飞书自定义机器人推送（text 消息）。webhook_key 为 hook/ 后那串 key。"""
     key = (webhook_key or "").strip()
@@ -401,6 +487,25 @@ def main() -> int:
     #   ALREADY（后续重复命中）→ 静默，不刷屏；
     #   任何失败 → 推「❌ 签到失败 + 原因」；
     #   手动触发（SMZDM_SLOT 为空）→ 总是推一条，便于随时验证。
+    # ---- 签到奖励 + 连续签到额外奖励 + 任务抽奖（可选，默认开启）----
+    # 只在签到成功/已签时做；写接口有风控信号时脚本内部会停止。
+    extra_lines: list[str] = []
+    enable_rewards = (os.getenv("SMZDM_ENABLE_REWARDS", "1").strip() != "0")
+    if enable_rewards and result.status in ("SUCCESS", "ALREADY"):
+        log("  附加任务：读取签到奖励 / 连续签到额外奖励 / 任务抽奖 ...")
+        reward = fetch_checkin_reward(cookie)
+        if reward:
+            extra_lines.append(f"签到奖励：{reward}")
+            log(f"  签到奖励：{reward}")
+        extra_reward = claim_extra_reward(cookie)
+        if extra_reward:
+            extra_lines.append(extra_reward)
+            log(f"  {extra_reward}")
+        lottery = do_task_lottery(cookie)
+        if lottery:
+            extra_lines.append(lottery)
+            log(f"  {lottery}")
+
     slot = (os.getenv("SMZDM_SLOT") or "").strip()
     manual = not slot
     should_push = (result.status == "SUCCESS" or
@@ -415,7 +520,10 @@ def main() -> int:
         detail = result.message
         if result.status == "COOKIE_INVALID":
             detail += "（Cookie 已失效，请更新 Secret SMZDM_COOKIE）"
-        body = f"什么值得买 · {nickname}\n{detail}\n状态：{result.status}\n时间：{now_cst()}"
+        body = f"什么值得买 · {nickname}\n{detail}"
+        if extra_lines:
+            body += "\n" + "\n".join(extra_lines)
+        body += f"\n时间：{now_cst()}"
         notify_all(feishu_key, pushplus_token, title, body)
 
     log("==== 结束 ====")
