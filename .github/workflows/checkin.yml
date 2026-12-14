@@ -2,9 +2,10 @@ name: SMZDM Daily Check-in
 
 on:
   schedule:
-    # GitHub Actions 使用 UTC 时间。双保险：脚本幂等，第一槽成功后第二槽只会返回「今日已签」
-    - cron: "30 16 * * *"   # 北京 00:30（主槽，凌晨，刻意避开整点高峰）
-    - cron: "10 23 * * *"   # 北京 07:10（备用槽，主槽被丢弃时兜底）
+    # GitHub cron 每个点各自随机漂移 1~6 小时，稀疏点位易全部漂出窗口。
+    # 加密到每小时一点（北京 08:30~23:30 共16点），脚本有时间窗守卫，窗口外跳过。
+    # 幂等：当天真正新签只有一次(SUCCESS)会推送，其余返回 ALREADY 静默，不刷屏。
+    - cron: "30 0-15 * * *"   # UTC 00:30~15:30 每小时 = 北京 08:30~23:30 每小时
   workflow_dispatch: {}
 
 permissions:
@@ -17,8 +18,7 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    # 必须大于「随机延时上限 25 分钟 + 执行时间」，否则长延时会被强制取消
-    timeout-minutes: 45
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -32,19 +32,11 @@ jobs:
       - name: Install dependencies
         run: pip install --no-cache-dir requests
 
-      - name: Random delay (0-25 min)
-        # 仅定时触发时打散执行时刻，降低固定时间特征；
-        # 手动触发（验证/补签）立即执行，便于快速反馈
-        if: github.event_name == 'schedule'
-        run: |
-          DELAY=$((RANDOM % 1500))
-          echo "本次随机延时 ${DELAY} 秒"
-          sleep $DELAY
-
       - name: Run check-in
         env:
           SMZDM_COOKIE: ${{ secrets.SMZDM_COOKIE }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          FEISHU_BOT_KEY: ${{ secrets.FEISHU_BOT_KEY }}
           SMZDM_SK: ${{ secrets.SMZDM_SK }}
           SMZDM_SLOT: ${{ github.event.schedule }}
         run: python checkin.py
