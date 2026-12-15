@@ -381,7 +381,9 @@ def feishu_notify(webhook_key: str, title: str, content: str) -> bool:
 
 def in_signin_window() -> bool:
     """时间窗守卫：只在北京 08:00~23:59 执行，窗口外跳过（对抗 GitHub cron 随机漂移）。"""
-    if (os.getenv("SMZDM_TIME_WINDOW", "1").strip() == "0"):
+    # 默认关闭守卫：用户要求签到不丢优先，几点签都行。
+    # 需恢复窗口限制时设 SMZDM_TIME_WINDOW=1。
+    if (os.getenv("SMZDM_TIME_WINDOW", "0").strip() != "1"):
         return True
     now = datetime.now(timezone(timedelta(hours=8)))
     minutes = now.hour * 60 + now.minute
