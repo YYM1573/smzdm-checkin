@@ -380,14 +380,14 @@ def feishu_notify(webhook_key: str, title: str, content: str) -> bool:
 
 
 def in_signin_window() -> bool:
-    """时间窗守卫：只在北京 08:30~23:30 执行，窗口外跳过（对抗 GitHub cron 随机漂移）。"""
+    """时间窗守卫：只在北京 08:00~23:59 执行，窗口外跳过（对抗 GitHub cron 随机漂移）。"""
     if (os.getenv("SMZDM_TIME_WINDOW", "1").strip() == "0"):
         return True
     now = datetime.now(timezone(timedelta(hours=8)))
     minutes = now.hour * 60 + now.minute
-    ok = 8 * 60 + 30 <= minutes <= 23 * 60 + 30
+    ok = 8 * 60 <= minutes <= 23 * 60 + 59
     if not ok:
-        log(f"时间窗守卫：当前北京 {now.strftime('%Y-%m-%d %H:%M:%S')} 不在 08:30~23:30，跳过本次执行")
+        log(f"时间窗守卫：当前北京 {now.strftime('%Y-%m-%d %H:%M:%S')} 不在 08:00~23:59，跳过本次执行")
     return ok
 
 
